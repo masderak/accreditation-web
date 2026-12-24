@@ -187,8 +187,9 @@
     } else if (q.type === 'choice_with_reason') {
       const keyDigit = key.replace(/\D/g, '');
       const digitOk = userAns.replace(/\D/g, '') === keyDigit && keyDigit.length > 0;
-      const reasonOk = (q.reasonKeywords && q.reasonKeywords.length)
-        ? keywordHit(userReason, q.reasonKeywords)
+      const rKw = (q.reasonKeywords && q.reasonKeywords.length) ? q.reasonKeywords : (q.keywords || []);
+      const reasonOk = rKw.length
+        ? keywordHit(userReason, rKw)
         : userReason.length >= 4;
       ok = digitOk && reasonOk;
     }
@@ -199,8 +200,8 @@
       userAnswer: q.type === 'choice_with_reason'
         ? (userAns + (userReason ? ' | Обоснование: ' + userReason : ''))
         : userAns,
-      correctAnswer: q.type === 'choice_with_reason' && q.reasonExample
-        ? `${key} (${q.reasonExample})`
+      correctAnswer: q.type === 'choice_with_reason' && (q.reasonExample || q.correctReason)
+        ? `${key} (${q.reasonExample || q.correctReason})`
         : key,
       correct: ok
     };
@@ -561,7 +562,7 @@
       if (okNums.has(q.number)) {
         answers[k] = q.correctAnswer;
         if (q.type === 'choice_with_reason') {
-          reasons[k] = q.reasonExample || (q.reasonKeywords || ['обоснование'])[0];
+          reasons[k] = q.reasonExample || q.correctReason || (q.reasonKeywords || q.keywords || ['обоснование'])[0];
         }
       } else {
         answers[k] = q.type === 'open_text' ? 'неверный ответ' : '9';
@@ -976,6 +977,7 @@
           <select id="auto-var">
             <option value="1">Вариант 1</option>
             <option value="2">Вариант 2</option>
+            <option value="3">Вариант 3</option>
             <option value="0">Любой вариант</option>
           </select>
           <div class="row mt-12">
