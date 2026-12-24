@@ -56,6 +56,7 @@
   let filterUser = '';
   let adminSearch = '';
   let myFilterVar = 0;
+  let lastRenderedQKey = null;
 
   const $app = document.getElementById('app');
   const $toast = document.getElementById('toast');
@@ -482,8 +483,8 @@
   }
 
   function openModal(title, bodyHtml) {
-    $modal.innerHTML = `<div class="modal-bg" data-act="close-modal">
-      <div class="modal-box" onclick="event.stopPropagation()">
+    $modal.innerHTML = `<div class="modal-bg">
+      <div class="modal-box">
         <div class="modal-title">${esc(title)}</div>
         ${bodyHtml}
       </div>
@@ -514,7 +515,10 @@
       resumeHtml = `<div class="card warn-card">
         <div style="font-weight:700;color:var(--warn)">Незавершённый тест</div>
         <div class="muted mt-8" style="color:var(--text)">${esc(saved.userName)} • Вариант ${saved.variantId}<br>Отвечено: ${answered}/${saved.maxScore} | Время: ${fmtDur(saved.durationSeconds)}</div>
-        <button class="btn btn-amber mt-12" data-act="resume-test">Продолжить решение ▶</button>
+        <div class="row mt-12">
+          <button class="btn btn-amber" data-act="resume-test">Продолжить ▶</button>
+          <button class="btn btn-outline danger auto" data-act="discard-active">Сбросить</button>
+        </div>
       </div>`;
     }
     const variantsHtml = (TESTS.variants || []).map(v => {
@@ -665,6 +669,12 @@
     if (!activeAttempt || !testQuestions.length) { screen = 'home'; render(); return; }
     const q = testQuestions[testIndex];
     const qKey = String(q.number);
+    const sameQ = lastRenderedQKey === qKey;
+    const prevScrollEl = $app.querySelector('.scroll-body');
+    const prevScrollTop = sameQ && prevScrollEl ? prevScrollEl.scrollTop : 0;
+    const prevChipsEl = document.getElementById('chips-wrap');
+    const prevChipsLeft = prevChipsEl ? prevChipsEl.scrollLeft : 0;
+    lastRenderedQKey = qKey;
     const answeredCount = testQuestions.filter(x => String(activeAttempt.answers[String(x.number)] || '').trim()).length;
     const pctDone = Math.round((answeredCount * 100) / testQuestions.length);
 
@@ -764,8 +774,15 @@
         </button>
       </div>`;
 
-    const curChip = $app.querySelector('.chip.current');
-    if (curChip && curChip.scrollIntoView) curChip.scrollIntoView({ inline: 'center', behavior: 'smooth' });
+    const newScrollEl = $app.querySelector('.scroll-body');
+    if (sameQ && newScrollEl) newScrollEl.scrollTop = prevScrollTop;
+    const newChipsEl = document.getElementById('chips-wrap');
+    if (sameQ && newChipsEl) {
+      newChipsEl.scrollLeft = prevChipsLeft;
+    } else {
+      const curChip = $app.querySelector('.chip.current');
+      if (curChip && curChip.scrollIntoView) curChip.scrollIntoView({ inline: 'center', behavior: 'smooth' });
+    }
 
     timerHandle = setInterval(() => {
       activeAttempt.durationSeconds++;
@@ -813,13 +830,27 @@
       setJson(SK.ATTEMPTS, all);
       ghUploadAttempt(record);
     }
+    const wasRetry = !!record.retryNumbers;
     localStorage.removeItem(SK.ACTIVE);
     activeAttempt = null;
+    lastRenderedQKey = null;
     screen = 'results';
     expandedAttemptIds.clear();
-    if (!record.retryNumbers) expandedAttemptIds.add(record.remoteKey);
+    if (!wasRetry) expandedAttemptIds.add(record.remoteKey);
     render();
-    toast(`Тест завершён: ${record.percent}% (${record.score}/${record.maxScore})`);
+    if (wasRetry) {
+      const rows = (record.details || []).map(d => `
+        <div class="card ${d.correct ? 'correct' : 'wrong'}" style="padding:8px;margin-top:6px;margin-bottom:0">
+          <div style="font-size:13px;font-weight:700">№${d.number} — ${d.correct ? 'Исправлено ✓' : 'Всё ещё ошибка'}</div>
+          <div class="tiny" style="color:var(--text)">Ответ: ${esc(d.userAnswer || '—')}</div>
+          ${!d.correct ? `<div class="tiny" style="color:var(--accent-bright)">Ключ: ${esc(d.correctAnswer)}</div>` : ''}
+        </div>`).join('');
+      openModal(`Работа над ошибками: ${record.percent}% (${record.score}/${record.maxScore})`, `
+        ${rows}
+        <button class="btn btn-amber mt-12" data-act="close-modal">Готово</button>`);
+    } else {
+      toast(`Тест завершён: ${record.percent}% (${record.score}/${record.maxScore})`);
+    }
   }
 
   // ==================== RESULTS (Мои итоги) ====================
@@ -1180,10 +1211,18 @@
     const act = t.dataset.act;
     if (act === 'back') { stopAutoRunner(); screen = 'home'; render(); bgSyncForScreen('home'); }
     else if (act === 'exit-test') { stopAutoRunner(); setJson(SK.ACTIVE, activeAttempt); screen = 'home'; render(); }
+    else if (act === 'discard-active') {
+      stopAutoRunner();
+      localStorage.removeItem(SK.ACTIVE);
+      activeAttempt = null;
+      lastRenderedQKey = null;
+      toast('Незавершённый тест сброшен');
+      renderHome();
+    }
     else if (act === 'resume-test') {
       activeAttempt = getJson(SK.ACTIVE, null);
-      if (activeAttempt) {
-        const v = TESTS.variants.find(x => x.id === activeAttempt.variantId);
+      const v = activeAttempt && TESTS.variants.find(x => x.id === activeAttempt.variantId);
+      if (activeAttempt && v && v.questions && v.questions.length) {
         const baseQs = activeAttempt.retryNumbers
           ? v.questions.filter(q => activeAttempt.retryNumbers.includes(q.number))
           : v.questions;
@@ -1191,8 +1230,14 @@
           ? seededShuffle(baseQs, activeAttempt.startedAt + 31)
           : baseQs.slice();
         testIndex = 0;
+        lastRenderedQKey = null;
         screen = 'test';
         render();
+      } else {
+        localStorage.removeItem(SK.ACTIVE);
+        activeAttempt = null;
+        toast('Не удалось восстановить тест');
+        renderHome();
       }
     }
     else if (act === 'clear-ans' && activeAttempt) {
@@ -1258,16 +1303,6 @@
           <button class="btn btn-outline" data-act="close-modal">Отмена</button>
           <button class="btn btn-amber" data-act="save-gh">Сохранить</button>
         </div>`);
-    }
-    else if (act === 'save-gh') {
-      const r = (document.getElementById('m-gh-repo')?.value || '').trim();
-      const tk = (document.getElementById('m-gh-tok')?.value || '').trim();
-      if (r) set(SK.GH_REPO, r);
-      if (tk) set(SK.GH_TOKEN, tk);
-      closeModal();
-      toast('GitHub сохранён');
-      try { toast(await ghSyncAttempts()); } catch {}
-      render();
     }
     else if (act === 'auto-instant') {
       const name = (document.getElementById('auto-user')?.value || '').trim() || 'Участник';
@@ -1345,6 +1380,13 @@
     }
   });
 
+  $app.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.id === 'inp-key') {
+      const btn = $app.querySelector('[data-act="unlock-key"]');
+      if (btn) btn.click();
+    }
+  });
+
   $app.addEventListener('change', (e) => {
     if (e.target.id === 'my-var-filter') { myFilterVar = Number(e.target.value); renderResults(); }
     else if (e.target.id === 'adm-var') { filterVar = Number(e.target.value); renderAdmin(); }
@@ -1354,6 +1396,7 @@
   });
 
   $modal.addEventListener('click', (e) => {
+    if (e.target.classList.contains('modal-bg')) { closeModal(); return; }
     const t = e.target.closest('[data-act]');
     if (!t) return;
     if (t.dataset.act === 'close-modal') closeModal();
