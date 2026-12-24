@@ -1,0 +1,10 @@
+{
+  "name": "Аккредитация",
+  "short_name": "Аккредитация",
+  "description": "Диагностическое тестирование (Zarnexis)",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#07080A",
+  "theme_color": "#07080A",
+  "orientation": "portrait"
+}
