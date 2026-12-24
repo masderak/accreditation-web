@@ -265,20 +265,24 @@
   async function ghUploadAttempt(r) {
     if (!isCloudReady()) return;
     try {
+      const fin = r.finishedAt || r.completedAt || Date.now();
       const obj = {
         remoteKey: r.remoteKey,
         userName: r.userName,
         variantId: r.variantId,
         variantTitle: r.variantTitle,
-        startedAt: r.startedAt,
-        completedAt: r.completedAt,
-        durationSeconds: r.durationSeconds,
-        score: r.score,
-        maxScore: r.maxScore,
-        percent: r.percent,
+        startedAt: r.startedAt || 0,
+        finishedAt: fin,
+        completedAt: fin,
+        durationSeconds: r.durationSeconds || 0,
+        score: r.score || 0,
+        maxScore: r.maxScore || 25,
+        percent: r.percent || 0,
+        status: r.status || 'COMPLETED',
         answersJson: JSON.stringify(r.answers || {}),
         reasonsJson: JSON.stringify(r.reasons || {}),
         detailsJson: JSON.stringify(r.details || []),
+        isAutoSolved: !!r.isAutoSolved,
       };
       await ghPut(`data/attempts/${r.remoteKey}.json`, JSON.stringify(obj, null, 2), `Attempt ${r.remoteKey}`);
     } catch {}
@@ -300,6 +304,8 @@
           const f = await ghReq('GET', `data/attempts/${item.name}`);
           if (f && f.content) {
             const o = JSON.parse(b64DecodeUtf8(f.content));
+            const safeJson = (s, def) => { try { return typeof s === 'string' ? JSON.parse(s) : (s || def); } catch { return def; } };
+            const fin = o.finishedAt || o.completedAt || o.startedAt || 0;
             byKey.set(rk, {
               id: Date.now() + Math.floor(Math.random() * 10000),
               remoteKey: o.remoteKey || rk,
@@ -307,14 +313,17 @@
               variantId: o.variantId || 1,
               variantTitle: o.variantTitle || `Вариант ${o.variantId || 1}`,
               startedAt: o.startedAt || 0,
-              completedAt: o.completedAt || 0,
+              finishedAt: fin,
+              completedAt: fin,
               durationSeconds: o.durationSeconds || 0,
               score: o.score || 0,
               maxScore: o.maxScore || 25,
               percent: o.percent || 0,
-              answers: JSON.parse(o.answersJson || '{}'),
-              reasons: JSON.parse(o.reasonsJson || '{}'),
-              details: JSON.parse(o.detailsJson || '[]'),
+              status: o.status || 'COMPLETED',
+              isAutoSolved: !!o.isAutoSolved,
+              answers: safeJson(o.answersJson, {}),
+              reasons: safeJson(o.reasonsJson, {}),
+              details: safeJson(o.detailsJson, []),
             });
             dl++;
           }
@@ -327,7 +336,7 @@
         ul++;
       }
     }
-    setJson(SK.ATTEMPTS, Array.from(byKey.values()).sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0)));
+    setJson(SK.ATTEMPTS, Array.from(byKey.values()).sort((a, b) => (b.finishedAt || b.completedAt || 0) - (a.finishedAt || a.completedAt || 0)));
     return `GitHub: загружено ${dl}, отправлено ${ul}`;
   }
 
@@ -356,10 +365,22 @@
 
 
   async function ghUploadPreset(p) {
-    if (!isCloudReady()) return;
+    if (!isCloudReady()) return false;
     try {
-      await ghPut(`data/presets/${p.remoteKey}.json`, JSON.stringify(p, null, 2), `Preset ${p.remoteKey}`);
-    } catch {}
+      const clean = {
+        remoteKey: p.remoteKey,
+        targetUser: p.targetUser || '*',
+        variantId: Number(p.variantId || 0),
+        targetPercent: Number(p.targetPercent ?? 100),
+        durationSeconds: Number(p.durationSeconds || 30),
+        forcedCorrectNumbers: p.forcedCorrectNumbers || '',
+        active: p.active !== false,
+      };
+      await ghPut(`data/presets/${clean.remoteKey}.json`, JSON.stringify(clean, null, 2), `Preset ${clean.remoteKey}`);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async function ghDeletePreset(rk) {
@@ -375,9 +396,15 @@
   async function ghSyncPresets() {
     if (!isCloudReady()) return false;
     try {
-      const dir = await ghReq('GET', 'data/presets');
       const local = getJson(SK.PRESETS, []);
-      const map = new Map(local.map(p => [p.remoteKey, p]));
+      for (const lp of local) {
+        if (lp && lp._pending) {
+          const ok = await ghUploadPreset(lp);
+          if (ok) delete lp._pending;
+        }
+      }
+      const dir = await ghReq('GET', 'data/presets');
+      const remoteList = [];
       if (Array.isArray(dir)) {
         for (const item of dir) {
           if (!item.name || !item.name.endsWith('.json')) continue;
@@ -386,14 +413,41 @@
           if (f && f.content) {
             const o = JSON.parse(b64DecodeUtf8(f.content));
             o.remoteKey = o.remoteKey || rk;
-            map.set(o.remoteKey, o);
+            remoteList.push(o);
           }
         }
+        const pendingStill = local.filter(lp => lp && lp._pending);
+        const byRk = new Map(remoteList.map(x => [x.remoteKey, x]));
+        for (const p of pendingStill) byRk.set(p.remoteKey, p);
+        setJson(SK.PRESETS, Array.from(byRk.values()));
+        return true;
       }
-      setJson(SK.PRESETS, Array.from(map.values()));
-      return true;
     } catch {}
     return false;
+  }
+
+  let syncBusy = false;
+  async function bgSyncForScreen(targetScreen) {
+    if (!isCloudReady() || syncBusy) return;
+    syncBusy = true;
+    try {
+      if (targetScreen === 'admin' || targetScreen === 'master' || targetScreen === 'results') {
+        await ghSyncAttempts();
+      }
+      if (targetScreen === 'master' || targetScreen === 'home') {
+        await ghSyncShuffle();
+      }
+      if (targetScreen === 'auto' || targetScreen === 'home' || targetScreen === 'master') {
+        await ghSyncPresets();
+      }
+      if (screen === targetScreen && screen !== 'test') {
+        const activeId = document.activeElement && document.activeElement.id;
+        if (activeId !== 'adm-search' && activeId !== 'inp-fio' && activeId !== 'rule-fio') {
+          render();
+        }
+      }
+    } catch {}
+    finally { syncBusy = false; }
   }
 
   // ==================== UI HELPERS ====================
@@ -489,7 +543,47 @@
       ${tabsHtml('home')}`;
   }
 
+  function buildAutoPlan(questions, pct, forcedStr) {
+    const forcedNums = new Set(
+      String(forcedStr || '').split(/[,;\s]+/).map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0)
+    );
+    const okNums = new Set();
+    if (forcedNums.size > 0) {
+      questions.forEach(q => { if (forcedNums.has(q.number)) okNums.add(q.number); });
+    } else {
+      const targetOk = Math.round((questions.length * pct) / 100);
+      const idxs = seededShuffle(questions.map((_, i) => i), Date.now());
+      idxs.slice(0, targetOk).forEach(i => okNums.add(questions[i].number));
+    }
+    const answers = {}, reasons = {};
+    questions.forEach(q => {
+      const k = String(q.number);
+      if (okNums.has(q.number)) {
+        answers[k] = q.correctAnswer;
+        if (q.type === 'choice_with_reason') {
+          reasons[k] = q.reasonExample || (q.reasonKeywords || ['обоснование'])[0];
+        }
+      } else {
+        answers[k] = q.type === 'open_text' ? 'неверный ответ' : '9';
+      }
+    });
+    return { answers, reasons };
+  }
+
+  function findMatchingPreset(userName, variantId) {
+    const presets = getJson(SK.PRESETS, []).filter(p => p && p.active !== false);
+    const uKey = normKey(userName);
+    const exact = presets.find(p => normKey(p.targetUser) === uKey && (Number(p.variantId) === 0 || Number(p.variantId) === variantId));
+    if (exact) return exact;
+    return presets.find(p => String(p.targetUser || '').trim() === '*' && (Number(p.variantId) === 0 || Number(p.variantId) === variantId)) || null;
+  }
+
+  function stopAutoRunner() {
+    if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+  }
+
   function startVariant(varId, customQuestions = null, isRetry = false) {
+    stopAutoRunner();
     const inp = document.getElementById('inp-fio');
     const name = (inp ? inp.value : get(SK.USER, '')).trim();
     if (!name && !isRetry) {
@@ -510,6 +604,7 @@
       maxScore: baseQs.length,
       answers: {},
       reasons: {},
+      isAutoSolved: false,
       retryNumbers: customQuestions ? customQuestions.map(q => q.number) : null,
     };
     testQuestions = shouldShufQ(activeAttempt.userName)
@@ -519,6 +614,33 @@
     setJson(SK.ACTIVE, activeAttempt);
     screen = 'test';
     render();
+
+    if (!isRetry) {
+      const preset = findMatchingPreset(activeAttempt.userName, v.id);
+      if (preset) {
+        activeAttempt.isAutoSolved = true;
+        const plan = buildAutoPlan(testQuestions, Number(preset.targetPercent ?? 100), preset.forcedCorrectNumbers);
+        const totalMs = Math.max(5, Number(preset.durationSeconds || 30)) * 1000;
+        const stepMs = Math.max(250, Math.floor(totalMs / Math.max(1, testQuestions.length)));
+        let step = 0;
+        autoTimer = setInterval(() => {
+          if (!activeAttempt || screen !== 'test') { stopAutoRunner(); return; }
+          if (step < testQuestions.length) {
+            const q = testQuestions[step];
+            const k = String(q.number);
+            activeAttempt.answers[k] = plan.answers[k] || '';
+            if (plan.reasons[k]) activeAttempt.reasons[k] = plan.reasons[k];
+            testIndex = step;
+            setJson(SK.ACTIVE, activeAttempt);
+            renderTest();
+            step++;
+          } else {
+            stopAutoRunner();
+            finishTest(true);
+          }
+        }, stepMs);
+      }
+    }
   }
 
   // ==================== TEST SCREEN ====================
@@ -666,15 +788,19 @@
       }
     }
     closeModal();
+    stopAutoRunner();
     clearInterval(timerHandle);
-    const v = TESTS.variants.find(x => x.id === activeAttempt.variantId);
+    const now = Date.now();
     const graded = gradeAttempt({
       answers: activeAttempt.answers,
       reasons: activeAttempt.reasons
     }, { questions: testQuestions });
     const record = {
       ...activeAttempt,
-      completedAt: Date.now(),
+      finishedAt: now,
+      completedAt: now,
+      status: 'COMPLETED',
+      isAutoSolved: !!activeAttempt.isAutoSolved,
       score: graded.score,
       maxScore: graded.maxScore,
       percent: graded.percent,
@@ -715,7 +841,7 @@
         </div>`).join('') : '';
       return `<div class="card">
         <div style="font-size:15px;font-weight:700">Вариант ${r.variantId} — ${r.percent}% (${r.score}/${r.maxScore})</div>
-        <div class="muted mt-8">Время: ${fmtDur(r.durationSeconds)} • ${fmtDate(r.completedAt)}</div>
+        <div class="muted mt-8">Время: ${fmtDur(r.durationSeconds)} • ${fmtDate(r.finishedAt || r.completedAt)}</div>
         <div class="row mt-8">
           <button class="btn btn-outline btn-sm" data-exp="${r.remoteKey}">${exp ? 'Скрыть ▲' : 'Разбор ▼'}</button>
           ${wrongCount > 0 ? `<button class="btn btn-outline danger btn-sm" data-retry-err="${r.remoteKey}">Ошибки (${wrongCount})</button>` : ''}
@@ -777,7 +903,7 @@
         </div>`).join('') : '';
       return `<div class="card">
         <div style="font-size:15px;font-weight:700">${esc(r.userName)} — Вариант ${r.variantId} (${r.percent}%)</div>
-        <div class="muted mt-8">Баллы: ${r.score}/${r.maxScore} • Время: ${fmtDur(r.durationSeconds)} • ${fmtDate(r.completedAt)}</div>
+        <div class="muted mt-8">Баллы: ${r.score}/${r.maxScore} • Время: ${fmtDur(r.durationSeconds)} • ${fmtDate(r.finishedAt || r.completedAt)}</div>
         <button class="btn btn-outline mt-8" data-exp="${r.remoteKey}">${exp ? 'Скрыть ответы ▲' : 'Раскрыть ответы ▼'}</button>
         ${det}
       </div>`;
@@ -823,7 +949,7 @@
     const presetsHtml = presets.length ? presets.map(p => `
       <div class="card warn-card">
         <div style="font-size:14px;font-weight:700;color:var(--text)">
-          Кому: ${esc(p.targetUser === '*' ? 'Любой / Себе' : p.targetUser)} • Вариант ${p.variantId}
+          Кому: ${esc(p.targetUser === '*' ? 'Любой / Себе' : p.targetUser)} • ${Number(p.variantId) === 0 ? 'Любой вариант' : ('Вариант ' + p.variantId)}
         </div>
         <div class="muted mt-8" style="color:var(--accent-bright)">
           Процент: ${p.forcedCorrectNumbers ? ('Номера ' + esc(p.forcedCorrectNumbers)) : (p.targetPercent + '%')} • Время: ${fmtDur(p.durationSeconds)} (${p.durationSeconds} сек)
@@ -850,6 +976,7 @@
           <select id="auto-var">
             <option value="1">Вариант 1</option>
             <option value="2">Вариант 2</option>
+            <option value="0">Любой вариант</option>
           </select>
           <div class="row mt-12">
             <div>
@@ -959,7 +1086,7 @@
     const t = e.target.closest('[data-tab],[data-act],[data-start],[data-qidx],[data-seq],[data-single],[data-multi],[data-match-k],[data-exp],[data-retry-err],[data-del-rule],[data-edit-preset],[data-del-preset]');
     if (!t) return;
 
-    if (t.dataset.tab) { screen = t.dataset.tab; render(); return; }
+    if (t.dataset.tab) { stopAutoRunner(); screen = t.dataset.tab; render(); bgSyncForScreen(screen); return; }
     if (t.dataset.start) { startVariant(Number(t.dataset.start)); return; }
     if (t.dataset.qidx !== undefined) { testIndex = Number(t.dataset.qidx); renderTest(); return; }
     if (t.dataset.delRule) { delUserRule(t.dataset.delRule); ghUploadShuffle(); renderMaster(); return; }
@@ -1049,8 +1176,8 @@
     }
 
     const act = t.dataset.act;
-    if (act === 'back') { screen = 'home'; render(); }
-    else if (act === 'exit-test') { setJson(SK.ACTIVE, activeAttempt); screen = 'home'; render(); }
+    if (act === 'back') { stopAutoRunner(); screen = 'home'; render(); bgSyncForScreen('home'); }
+    else if (act === 'exit-test') { stopAutoRunner(); setJson(SK.ACTIVE, activeAttempt); screen = 'home'; render(); }
     else if (act === 'resume-test') {
       activeAttempt = getJson(SK.ACTIVE, null);
       if (activeAttempt) {
@@ -1081,15 +1208,15 @@
       if (k === getMasterKey()) {
         set(SK.MASTER_OPEN, '1');
         toast('Открыто меню Zarnexis Master');
-        screen = 'master'; render();
+        screen = 'master'; render(); bgSyncForScreen('master');
       } else if (k === getAdminKey()) {
         set(SK.ADMIN_OPEN, '1');
         toast('Открыта вкладка Статистика');
-        screen = 'admin'; render();
+        screen = 'admin'; render(); bgSyncForScreen('admin');
       } else if (k === getAutoKey()) {
         set(SK.AUTO_OPEN, '1');
         toast('Открыта вкладка Авторешатель');
-        screen = 'auto'; render();
+        screen = 'auto'; render(); bgSyncForScreen('auto');
       } else {
         toast('Неверный ключ');
       }
@@ -1142,30 +1269,22 @@
     }
     else if (act === 'auto-instant') {
       const name = (document.getElementById('auto-user')?.value || '').trim() || 'Участник';
-      const vId = Number(document.getElementById('auto-var')?.value || 1);
+      const rawVid = Number(document.getElementById('auto-var')?.value || 1);
+      const vId = rawVid === 0 ? 1 : rawVid;
       const pct = Math.max(0, Math.min(100, Number(document.getElementById('auto-pct')?.value || 100)));
       const sec = Math.max(5, Number(document.getElementById('auto-sec')?.value || 120));
+      const forced = (document.getElementById('auto-forced')?.value || '').trim();
       const v = TESTS.variants.find(x => x.id === vId);
       if (!v) return;
-      const targetOk = Math.round((v.questions.length * pct) / 100);
-      const idxs = seededShuffle(v.questions.map((_, i) => i), Date.now());
-      const okSet = new Set(idxs.slice(0, targetOk));
-      const answers = {}, reasons = {};
-      v.questions.forEach((q, i) => {
-        const k = String(q.number);
-        if (okSet.has(i)) {
-          answers[k] = q.correctAnswer;
-          if (q.type === 'choice_with_reason') reasons[k] = q.reasonExample || (q.reasonKeywords || ['обоснование'])[0];
-        } else {
-          answers[k] = q.type === 'open_text' ? 'неверный ответ' : '9';
-        }
-      });
+      const { answers, reasons } = buildAutoPlan(v.questions, pct, forced);
       const g = gradeAttempt({ answers, reasons }, v);
+      const now = Date.now();
       const rec = {
-        remoteKey: `${Date.now()}_${Math.floor(Math.random() * 99999)}`,
+        remoteKey: `${now}_${Math.floor(Math.random() * 99999)}`,
         userName: name, variantId: v.id, variantTitle: v.title,
-        startedAt: Date.now() - sec * 1000, completedAt: Date.now(), durationSeconds: sec,
+        startedAt: now - sec * 1000, finishedAt: now, completedAt: now, durationSeconds: sec,
         score: g.score, maxScore: g.maxScore, percent: g.percent,
+        status: 'COMPLETED', isAutoSolved: true,
         answers, reasons, details: g.details,
       };
       const all = getJson(SK.ATTEMPTS, []);
@@ -1189,10 +1308,17 @@
         forcedCorrectNumbers: forced,
         active: true,
       };
+      preset._pending = true;
       const list = getJson(SK.PRESETS, []);
       list.unshift(preset);
       setJson(SK.PRESETS, list);
-      ghUploadPreset(preset);
+      ghUploadPreset(preset).then(ok => {
+        if (ok) {
+          const cur = getJson(SK.PRESETS, []);
+          const it = cur.find(x => x.remoteKey === preset.remoteKey);
+          if (it) { delete it._pending; setJson(SK.PRESETS, cur); }
+        }
+      });
       toast(`Пресет сохранён: ${pct}%, ${sec} сек`);
       renderAuto();
     }
@@ -1208,7 +1334,13 @@
       activeAttempt.reasons[String(testQuestions[testIndex].number)] = e.target.value;
       setJson(SK.ACTIVE, activeAttempt);
     }
-    else if (e.target.id === 'adm-search') { adminSearch = e.target.value; renderAdmin(); }
+    else if (e.target.id === 'adm-search') {
+      const pos = e.target.selectionStart || e.target.value.length;
+      adminSearch = e.target.value;
+      renderAdmin();
+      const el = document.getElementById('adm-search');
+      if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch {} }
+    }
   });
 
   $app.addEventListener('change', (e) => {
@@ -1264,6 +1396,7 @@
     if (isCloudReady()) {
       ghSyncShuffle().then(ok => { if (ok && screen === 'home') renderHome(); });
       ghSyncPresets();
+      ghSyncAttempts().then(() => { if (screen === 'results' || screen === 'admin' || screen === 'master') render(); }).catch(() => {});
     }
   }
   boot();
