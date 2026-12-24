@@ -898,6 +898,84 @@
       ${tabsHtml('results')}`;
   }
 
+  function openUserDossier(userName) {
+    const all = getJson(SK.ATTEMPTS, []);
+    const list = all.filter(a => normKey(a.userName) === normKey(userName))
+      .sort((a, b) => (b.finishedAt || b.completedAt || 0) - (a.finishedAt || a.completedAt || 0));
+    if (!list.length) { toast('Нет попыток для: ' + userName); return; }
+    const total = list.length;
+    const best = list.reduce((m, r) => Math.max(m, r.percent || 0), 0);
+    const worst = list.reduce((m, r) => Math.min(m, r.percent || 0), 100);
+    const avg = Math.round(list.reduce((s, r) => s + (r.percent || 0), 0) / total);
+    const totalSec = list.reduce((s, r) => s + (r.durationSeconds || 0), 0);
+    const avgSec = Math.round(totalSec / total);
+    const chrono = list.slice().reverse();
+    const delta = total >= 2 ? ((chrono[total - 1].percent || 0) - (chrono[0].percent || 0)) : 0;
+    const deltaStr = total < 2 ? '1 попытка' : (delta > 0 ? `+${delta}% (рост)` : (delta < 0 ? `${delta}% (спад)` : '0% (стабильно)'));
+
+    const byVar = { 1: [], 2: [], 3: [] };
+    const missMap = {};
+    for (const r of list) {
+      if (byVar[r.variantId]) byVar[r.variantId].push(r);
+      for (const d of (r.details || [])) {
+        if (!missMap[d.number]) missMap[d.number] = { tot: 0, err: 0 };
+        missMap[d.number].tot++;
+        if (!d.correct) missMap[d.number].err++;
+      }
+    }
+    const varsDone = [1, 2, 3].filter(v => byVar[v].length > 0).length;
+    const varRows = [1, 2, 3].map(v => {
+      const vl = byVar[v];
+      if (!vl.length) return `<div class="muted">Вариант ${v}: не решал</div>`;
+      const vb = vl.reduce((m, r) => Math.max(m, r.percent || 0), 0);
+      const va = Math.round(vl.reduce((s, r) => s + (r.percent || 0), 0) / vl.length);
+      const vt = vl.reduce((m, r) => Math.min(m, r.durationSeconds || 0), Infinity);
+      return `<div style="font-size:13px;margin-top:3px"><b>Вариант ${v}:</b> ${vl.length} поп. • Лучший ${vb}% • Средн. ${va}% • Мин. ${fmtDur(vt)}</div>`;
+    }).join('');
+
+    const weak = Object.entries(missMap)
+      .filter(([, v]) => v.err > 0)
+      .map(([n, v]) => ({ n: Number(n), pct: Math.round(v.err * 100 / v.tot), err: v.err, tot: v.tot }))
+      .sort((a, b) => b.pct - a.pct || a.n - b.n).slice(0, 5);
+    const weakHtml = weak.length ? `
+      <div class="label-caps mt-12">Частые ошибки (слабые места)</div>
+      ${weak.map(w => `<div class="muted">• №${w.n} — ${w.pct}% ошибок (${w.err}/${w.tot})</div>`).join('')}` : '';
+
+    const histHtml = list.map(r => `
+      <div class="card alt" style="padding:10px;margin-top:6px;margin-bottom:0">
+        <div style="font-size:13px;font-weight:700">${fmtDate(r.finishedAt || r.completedAt)} • Вариант ${r.variantId}${r.isAutoSolved ? ' [Авто]' : ''}</div>
+        <div class="muted" style="color:var(--text);margin-top:2px">Результат: ${r.percent}% (${r.score}/${r.maxScore}) • Время: ${fmtDur(r.durationSeconds)}</div>
+      </div>`).join('');
+
+    openModal(`Досье: ${userName}`, `
+      <div class="card accent-border" style="padding:10px;margin-bottom:10px">
+        <div style="font-size:13px;line-height:1.45">
+          <b>Попыток:</b> ${total} • <b>Вариантов:</b> ${varsDone}/3<br>
+          <b>Лучший:</b> ${best}% • <b>Средний:</b> ${avg}% • <b>Худший:</b> ${worst}%<br>
+          <b>Динамика:</b> ${deltaStr}<br>
+          <b>Время:</b> всего ${fmtDur(totalSec)} (в ср. ${fmtDur(avgSec)})
+        </div>
+      </div>
+      <div class="label-caps">По вариантам</div>
+      ${varRows}
+      ${weakHtml}
+      <div class="label-caps mt-12">История попыток</div>
+      ${histHtml}
+      <div class="row mt-12">
+        <button class="btn btn-outline accent" data-act="filter-dossier-user" data-uname="${esc(userName)}">Фильтр по нему</button>
+        <button class="btn btn-amber" data-act="close-modal">Закрыть</button>
+      </div>`);
+  }
+
+  function openPickUserDossier() {
+    const all = getJson(SK.ATTEMPTS, []);
+    const users = Array.from(new Set(all.map(a => a.userName).filter(Boolean))).sort();
+    if (!users.length) { toast('Пока нет участников'); return; }
+    openModal('Выберите участника для досье', `
+      ${users.map(u => `<button class="btn btn-outline mt-8" data-act="pick-dossier" data-uname="${esc(u)}">${esc(u)}</button>`).join('')}
+      <button class="btn btn-amber mt-12" data-act="close-modal">Отмена</button>`);
+  }
+
   // ==================== ADMIN STATS (NO GitHub token/repo here) ====================
   function renderAdmin() {
     const all = getJson(SK.ATTEMPTS, []);
@@ -936,7 +1014,10 @@
       return `<div class="card">
         <div style="font-size:15px;font-weight:700">${esc(r.userName)} — Вариант ${r.variantId} (${r.percent}%)</div>
         <div class="muted mt-8">Баллы: ${r.score}/${r.maxScore} • Время: ${fmtDur(r.durationSeconds)} • ${fmtDate(r.finishedAt || r.completedAt)}</div>
-        <button class="btn btn-outline mt-8" data-exp="${r.remoteKey}">${exp ? 'Скрыть ответы ▲' : 'Раскрыть ответы ▼'}</button>
+        <div class="row mt-8">
+          <button class="btn btn-outline" data-exp="${r.remoteKey}">${exp ? 'Скрыть ▲' : 'Ответы ▼'}</button>
+          <button class="btn btn-outline accent" data-dossier="${esc(r.userName)}">📊 Досье</button>
+        </div>
         ${det}
       </div>`;
     }).join('');
@@ -968,7 +1049,8 @@
           </select>
         </div>
         <div class="row mb-8">
-          <button class="btn btn-amber" data-act="sync-now">↻ Синхронизировать с GitHub</button>
+          <button class="btn btn-amber" data-act="sync-now">↻ Синхронизация</button>
+          <button class="btn btn-outline accent" data-act="open-dossier">📊 Досье человека</button>
         </div>
         ${cards || '<div class="card muted">Нет результатов по выбранному фильтру.</div>'}
       </div>
@@ -1037,6 +1119,7 @@
     const all = getJson(SK.ATTEMPTS, []);
     const uniq = new Set(all.map(a => a.userName)).size;
     const avg = all.length ? Math.round(all.reduce((s, r) => s + (r.percent || 0), 0) / all.length) : 0;
+    const solvedUsers = Array.from(new Set(all.map(a => a.userName).filter(Boolean))).sort();
     const rules = getUserRules();
     const rulesHtml = rules.length ? rules.map(r => `
       <div class="rule-row">
@@ -1071,7 +1154,11 @@
           <label class="cb-row"><input id="cb-go" type="checkbox" ${getGlobalShufOpt() ? 'checked' : ''}> Перемешивать варианты ответов</label>
           <div style="height:1px;background:var(--border);margin:10px 0"></div>
           <div class="label-caps">Для конкретного человека</div>
-          <input id="rule-fio" type="text" placeholder="ФИО (напр. Казаков)">
+          <select id="rule-pick-user" class="mb-8">
+            <option value="">— Выбрать из решавших —</option>
+            ${solvedUsers.map(u => `<option value="${esc(u)}">${esc(u)}</option>`).join('')}
+          </select>
+          <input id="rule-fio" type="text" placeholder="Или введите ФИО вручную (напр. Казаков)">
           <label class="cb-row"><input id="cb-uq" type="checkbox" checked> Перемешивать вопросы для него</label>
           <label class="cb-row"><input id="cb-uo" type="checkbox" checked> Перемешивать варианты для него</label>
           <button class="btn btn-amber mt-8" data-act="save-rule">Сохранить правило</button>
@@ -1116,7 +1203,7 @@
 
   // ==================== EVENTS ====================
   $app.addEventListener('click', async (e) => {
-    const t = e.target.closest('[data-tab],[data-act],[data-start],[data-qidx],[data-seq],[data-single],[data-multi],[data-match-k],[data-exp],[data-retry-err],[data-del-rule],[data-edit-preset],[data-del-preset]');
+    const t = e.target.closest('[data-tab],[data-act],[data-start],[data-qidx],[data-seq],[data-single],[data-multi],[data-match-k],[data-exp],[data-retry-err],[data-del-rule],[data-edit-preset],[data-del-preset],[data-dossier]');
     if (!t) return;
 
     if (t.dataset.tab) { stopAutoRunner(); screen = t.dataset.tab; render(); bgSyncForScreen(screen); return; }
@@ -1148,6 +1235,7 @@
       }
       return;
     }
+    if (t.dataset.dossier) { openUserDossier(t.dataset.dossier); return; }
     if (t.dataset.exp) {
       const id = t.dataset.exp;
       if (expandedAttemptIds.has(id)) expandedAttemptIds.delete(id); else expandedAttemptIds.add(id);
@@ -1284,6 +1372,10 @@
       toast(`Правило сохранено для: ${fio}`);
       renderMaster();
     }
+    else if (act === 'open-dossier') {
+      if (filterUser) openUserDossier(filterUser);
+      else openPickUserDossier();
+    }
     else if (act === 'sync-now') {
       try {
         const msg = await ghSyncAttempts();
@@ -1393,6 +1485,18 @@
     else if (e.target.id === 'adm-user') { filterUser = e.target.value; renderAdmin(); }
     else if (e.target.id === 'cb-gq') { set(SK.SHUF_Q, e.target.checked ? '1' : '0'); ghUploadShuffle(); }
     else if (e.target.id === 'cb-go') { set(SK.SHUF_OPT, e.target.checked ? '1' : '0'); ghUploadShuffle(); }
+    else if (e.target.id === 'rule-pick-user') {
+      const picked = e.target.value;
+      if (picked) {
+        const inp = document.getElementById('rule-fio');
+        if (inp) inp.value = picked;
+        const existing = getUserRules().find(r => normKey(r.name) === normKey(picked));
+        const cbq = document.getElementById('cb-uq');
+        const cbo = document.getElementById('cb-uo');
+        if (cbq) cbq.checked = existing ? !!existing.q : true;
+        if (cbo) cbo.checked = existing ? !!existing.opt : true;
+      }
+    }
   });
 
   $modal.addEventListener('click', (e) => {
@@ -1400,6 +1504,12 @@
     const t = e.target.closest('[data-act]');
     if (!t) return;
     if (t.dataset.act === 'close-modal') closeModal();
+    else if (t.dataset.act === 'pick-dossier') { openUserDossier(t.dataset.uname || ''); }
+    else if (t.dataset.act === 'filter-dossier-user') {
+      filterUser = t.dataset.uname || '';
+      closeModal();
+      renderAdmin();
+    }
     else if (t.dataset.act === 'force-finish') finishTest(true);
     else if (t.dataset.act === 'apply-edit-preset') {
       const rk = t.dataset.rk;
