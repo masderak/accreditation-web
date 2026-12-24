@@ -19,6 +19,7 @@
     SHUF_Q: 'acc_shuf_q',
     SHUF_OPT: 'acc_shuf_opt',
     SHUF_USERS: 'acc_shuf_users',
+    DEVICE_ID: 'acc_device_id_v1',
   };
 
   const DEFAULT_REPO = 'masderak/accreditation-data';
@@ -42,6 +43,18 @@
     .replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
   const getToken = () => get(SK.GH_TOKEN, '').trim();
   const isCloudReady = () => !!(PROXY_URL || (getRepo() && getToken()));
+  const isMaster = () => get(SK.MASTER_OPEN, '0') === '1';
+  function getDeviceId() {
+    let id = get(SK.DEVICE_ID, '');
+    if (!id) {
+      const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+      const hex = Math.floor(Math.random() * 0xFFFFFF).toString(16).toUpperCase().padStart(6, '0');
+      id = (isIos ? 'IOS-' : 'WEB-') + hex;
+      set(SK.DEVICE_ID, id);
+    }
+    return id;
+  }
+  const getAttDevId = (r) => (r && (r.deviceId || (r.reasons && r.reasons._deviceId))) || '';
 
   // ==================== STATE ====================
   let TESTS = { variants: [] };
@@ -54,6 +67,7 @@
   let expandedAttemptIds = new Set();
   let filterVar = 0;
   let filterUser = '';
+  let filterDate = '';
   let adminSearch = '';
   let myFilterVar = 0;
   let lastRenderedQKey = null;
@@ -79,6 +93,18 @@
     sec = Math.max(0, Math.floor(sec || 0));
     const m = Math.floor(sec / 60), s = sec % 60;
     return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+  }
+
+  function fmtDay(ts) {
+    const d = new Date(ts || Date.now());
+    const p = n => String(n).padStart(2, '0');
+    return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()}`;
+  }
+
+  function fmtTime(ts) {
+    const d = new Date(ts || Date.now());
+    const p = n => String(n).padStart(2, '0');
+    return `${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
   function fmtDate(ts) {
@@ -282,11 +308,22 @@
         percent: r.percent || 0,
         status: r.status || 'COMPLETED',
         answersJson: JSON.stringify(r.answers || {}),
-        reasonsJson: JSON.stringify(r.reasons || {}),
+        reasonsJson: JSON.stringify(Object.assign({}, r.reasons || {}, getAttDevId(r) ? { _deviceId: getAttDevId(r) } : {})),
         detailsJson: JSON.stringify(r.details || []),
         isAutoSolved: !!r.isAutoSolved,
+        deviceId: getAttDevId(r),
       };
       await ghPut(`data/attempts/${r.remoteKey}.json`, JSON.stringify(obj, null, 2), `Attempt ${r.remoteKey}`);
+    } catch {}
+  }
+
+  async function ghDeleteAttempt(rk) {
+    if (!isCloudReady() || !rk) return;
+    try {
+      const cur = await ghReq('GET', `data/attempts/${rk}.json`);
+      if (cur && cur.sha) {
+        await ghReq('DELETE', `data/attempts/${rk}.json`, { message: `Delete attempt ${rk}`, sha: cur.sha });
+      }
     } catch {}
   }
 
@@ -301,16 +338,20 @@
       for (const item of dir) {
         if (!item.name || !item.name.endsWith('.json')) continue;
         const rk = item.name.slice(0, -5);
+        const sha = item.sha || '';
         remoteKeys.add(rk);
-        if (!byKey.has(rk)) {
+        const prev = byKey.get(rk);
+        if (!prev || (sha && prev._sha !== sha)) {
           const f = await ghReq('GET', `data/attempts/${item.name}`);
           if (f && f.content) {
             const o = JSON.parse(b64DecodeUtf8(f.content));
             const safeJson = (s, def) => { try { return typeof s === 'string' ? JSON.parse(s) : (s || def); } catch { return def; } };
             const fin = o.finishedAt || o.completedAt || o.startedAt || 0;
             byKey.set(rk, {
-              id: Date.now() + Math.floor(Math.random() * 10000),
+              id: (prev && prev.id) || (Date.now() + Math.floor(Math.random() * 10000)),
               remoteKey: o.remoteKey || rk,
+              _sha: sha,
+              _synced: true,
               userName: o.userName || 'Без имени',
               variantId: o.variantId || 1,
               variantTitle: o.variantTitle || `Вариант ${o.variantId || 1}`,
@@ -323,6 +364,7 @@
               percent: o.percent || 0,
               status: o.status || 'COMPLETED',
               isAutoSolved: !!o.isAutoSolved,
+              deviceId: o.deviceId || (safeJson(o.reasonsJson, {})._deviceId || ''),
               answers: safeJson(o.answersJson, {}),
               reasons: safeJson(o.reasonsJson, {}),
               details: safeJson(o.detailsJson, []),
@@ -333,9 +375,18 @@
       }
     }
     for (const a of local) {
-      if (a.remoteKey && !remoteKeys.has(a.remoteKey)) {
-        await ghUploadAttempt(a);
-        ul++;
+      if (!a.remoteKey) continue;
+      if (!remoteKeys.has(a.remoteKey)) {
+        if (Array.isArray(dir) && a._synced) {
+          byKey.delete(a.remoteKey);
+        } else {
+          await ghUploadAttempt(a);
+          a._synced = true;
+          ul++;
+        }
+      } else {
+        const cur = byKey.get(a.remoteKey);
+        if (cur) cur._synced = true;
       }
     }
     setJson(SK.ATTEMPTS, Array.from(byKey.values()).sort((a, b) => (b.finishedAt || b.completedAt || 0) - (a.finishedAt || a.completedAt || 0)));
@@ -818,6 +869,7 @@
       finishedAt: now,
       completedAt: now,
       status: 'COMPLETED',
+      deviceId: getDeviceId(),
       isAutoSolved: !!activeAttempt.isAutoSolved,
       score: graded.score,
       maxScore: graded.maxScore,
@@ -898,6 +950,52 @@
       ${tabsHtml('results')}`;
   }
 
+  function openEditAttemptModal(rk, returnToDossier = false) {
+    if (!isMaster()) return;
+    const all = getJson(SK.ATTEMPTS, []);
+    const r = all.find(x => x.remoteKey === rk);
+    if (!r) return;
+    const dVal = fmtDate(r.finishedAt || r.completedAt || r.startedAt);
+    openModal('Изменить попытку (Zarnexis)', `
+      <div class="muted mb-8">ФИО участника:</div>
+      <input id="ea-fio" type="text" value="${esc(r.userName)}">
+      <div class="muted mt-12 mb-8">Вариант:</div>
+      <select id="ea-var">
+        <option value="1" ${r.variantId === 1 ? 'selected' : ''}>Вариант 1</option>
+        <option value="2" ${r.variantId === 2 ? 'selected' : ''}>Вариант 2</option>
+        <option value="3" ${r.variantId === 3 ? 'selected' : ''}>Вариант 3</option>
+      </select>
+      <div class="row mt-12">
+        <div>
+          <div class="muted mb-8">Процент (0–100):</div>
+          <input id="ea-pct" type="number" min="0" max="100" value="${r.percent}">
+        </div>
+        <div>
+          <div class="muted mb-8">Баллы (из ${r.maxScore}):</div>
+          <input id="ea-sc" type="number" min="0" max="${r.maxScore}" value="${r.score}">
+        </div>
+      </div>
+      <div class="muted mt-12 mb-8">Время решения (сек):</div>
+      <input id="ea-dur" type="number" min="0" value="${r.durationSeconds}">
+      <div class="muted mt-12 mb-8">Дата и время (дд.мм.гггг чч:мм):</div>
+      <input id="ea-date" type="text" value="${esc(dVal)}">
+      <div class="row mt-12">
+        <button class="btn btn-outline" data-act="close-modal">Отмена</button>
+        <button class="btn btn-amber" data-act="save-edit-attempt" data-rk="${esc(rk)}" data-ret="${returnToDossier ? '1' : '0'}">Сохранить</button>
+      </div>`);
+  }
+
+  function openRenameUserModal(oldName) {
+    if (!isMaster()) return;
+    openModal(`Переименовать: ${oldName}`, `
+      <div class="muted mb-8">Новое ФИО (изменится во всех попытках):</div>
+      <input id="ru-name" type="text" value="${esc(oldName)}">
+      <div class="row mt-12">
+        <button class="btn btn-outline" data-act="close-modal">Отмена</button>
+        <button class="btn btn-amber" data-act="apply-rename-user" data-old="${esc(oldName)}">Сохранить</button>
+      </div>`);
+  }
+
   function openUserDossier(userName) {
     const all = getJson(SK.ATTEMPTS, []);
     const list = all.filter(a => normKey(a.userName) === normKey(userName))
@@ -947,22 +1045,141 @@
         <div class="muted" style="color:var(--text);margin-top:2px">Результат: ${r.percent}% (${r.score}/${r.maxScore}) • Время: ${fmtDur(r.durationSeconds)}</div>
       </div>`).join('');
 
+    const userDevs = Array.from(new Set(list.map(getAttDevId).filter(Boolean)));
+    const otherNames = userDevs.length ? Array.from(new Set(
+      all.filter(a => userDevs.includes(getAttDevId(a)) && normKey(a.userName) !== normKey(userName)).map(a => a.userName)
+    )) : [];
+    const devWarnHtml = otherNames.length ? `<div class="card warn-card" style="padding:8px 10px;margin-bottom:10px;font-size:12px;font-weight:700;color:var(--warn)">⚠ С этого же устройства решали как: ${esc(otherNames.join(', '))}</div>` : '';
+    const devLineStr = userDevs.length ? `<br>Устройство: <b>${esc(userDevs.join(', '))}</b>` : '';
+    const varCards = [1, 2, 3].map(v => {
+      const vl = byVar[v];
+      const has = vl.length > 0;
+      const vb = has ? vl.reduce((m, r) => Math.max(m, r.percent || 0), 0) : 0;
+      return `<div class="card alt" style="padding:8px;margin:0;text-align:center;border-color:${has ? 'var(--accent)' : 'var(--border)'}">
+        <div style="font-size:11px;font-weight:700;color:${has ? 'var(--accent-bright)' : 'var(--text-muted)'}">В${v}</div>
+        <div style="font-size:16px;font-weight:800;color:${has ? 'var(--text)' : 'var(--text-muted)'}">${has ? vb + '%' : '—'}</div>
+        <div class="tiny">${has ? vl.length + ' поп.' : 'не решал'}</div>
+      </div>`;
+    }).join('');
+    const weakBadges = weak.length ? `
+      <div class="label-caps mt-12">Слабые места</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px">${weak.map(w => `<span style="background:var(--danger-bg);border:1px solid var(--danger);border-radius:8px;padding:4px 8px;font-size:11px;font-weight:700">№${w.n} (${w.pct}%)</span>`).join('')}</div>` : '';
+    const histRows = list.map(r => {
+      const good = (r.percent || 0) >= 70;
+      return `<div class="card alt" style="padding:10px;margin-top:6px;margin-bottom:0;display:flex;align-items:center;gap:10px">
+        <div style="flex:1;min-width:0">
+          <div style="font-size:13px;font-weight:700">Вариант ${r.variantId}${r.isAutoSolved ? ' • Авто' : ''}</div>
+          <div class="tiny" style="margin-top:2px">${fmtDate(r.finishedAt || r.completedAt)} • ${r.score}/${r.maxScore} • ${fmtDur(r.durationSeconds)}</div>
+        </div>
+        <div style="background:${good ? 'var(--ok-bg)' : 'var(--accent-dark)'};border:1px solid ${good ? 'var(--ok)' : 'var(--accent)'};color:${good ? 'var(--ok)' : 'var(--accent-bright)'};border-radius:8px;padding:4px 10px;font-weight:800;font-size:14px">${r.percent}%</div>
+        ${isMaster() ? `<button class="btn btn-outline accent btn-sm" style="padding:4px 8px" data-act="edit-attempt" data-rk="${esc(r.remoteKey)}" data-ret="1">✏</button><button class="btn btn-outline danger btn-sm" style="padding:4px 8px" data-act="del-attempt" data-rk="${esc(r.remoteKey)}" data-uname="${esc(userName)}">✕</button>` : ''}
+      </div>`;
+    }).join('');
     openModal(`Досье: ${userName}`, `
-      <div class="card accent-border" style="padding:10px;margin-bottom:10px">
-        <div style="font-size:13px;line-height:1.45">
-          <b>Попыток:</b> ${total} • <b>Вариантов:</b> ${varsDone}/3<br>
-          <b>Лучший:</b> ${best}% • <b>Средний:</b> ${avg}% • <b>Худший:</b> ${worst}%<br>
-          <b>Динамика:</b> ${deltaStr}<br>
-          <b>Время:</b> всего ${fmtDur(totalSec)} (в ср. ${fmtDur(avgSec)})
+      <div class="row" style="gap:6px">
+        <div class="card alt" style="padding:10px 6px;margin:0;text-align:center"><div style="font-size:18px;font-weight:800">${total}</div><div class="tiny">ПОПЫТОК</div></div>
+        <div class="card alt" style="padding:10px 6px;margin:0;text-align:center"><div style="font-size:18px;font-weight:800;color:var(--accent-bright)">${best}%</div><div class="tiny">ЛУЧШИЙ</div></div>
+        <div class="card alt" style="padding:10px 6px;margin:0;text-align:center"><div style="font-size:18px;font-weight:800">${avg}%</div><div class="tiny">СРЕДНИЙ</div></div>
+      </div>
+      <div class="tiny" style="text-align:center;margin:8px 0 10px">Время: ${fmtDur(totalSec)} (ср. ${fmtDur(avgSec)}) • Динамика: ${deltaStr} • Мин: ${worst}%${devLineStr}</div>
+      ${devWarnHtml}
+      <div class="label-caps">По вариантам</div>
+      <div class="row" style="gap:6px">${varCards}</div>
+      ${weakBadges}
+      <div class="label-caps mt-12">История попыток</div>
+      ${histRows}
+      ${isMaster() ? `<div class="row mt-12">
+        <button class="btn btn-outline accent" data-act="open-rename-user" data-uname="${esc(userName)}">✏ Переименовать</button>
+        <button class="btn btn-outline danger" data-act="confirm-del-user" data-uname="${esc(userName)}">🗑 Удалить чел.</button>
+      </div>` : ''}
+      <div class="row mt-8">
+        <button class="btn btn-outline accent" data-act="filter-dossier-user" data-uname="${esc(userName)}">Фильтр</button>
+        <button class="btn btn-amber" data-act="close-modal">Закрыть</button>
+      </div>`);
+  }
+
+  let dateModalKey = '';
+  let dateModalChecked = new Set();
+
+  function openDatesPicker() {
+    const all = getJson(SK.ATTEMPTS, []);
+    if (!all.length) { toast('Пока нет попыток'); return; }
+    const byDate = new Map();
+    for (const r of all) {
+      const dk = fmtDay(r.finishedAt || r.completedAt || r.startedAt);
+      if (!byDate.has(dk)) byDate.set(dk, []);
+      byDate.get(dk).push(r);
+    }
+    const rows = Array.from(byDate.entries()).map(([dk, dl]) => {
+      const uCnt = new Set(dl.map(r => r.userName)).size;
+      const avg = Math.round(dl.reduce((s, r) => s + (r.percent || 0), 0) / dl.length);
+      const good = avg >= 70;
+      return `<div class="card alt" data-act="open-date-day" data-dk="${esc(dk)}" style="cursor:pointer;padding:10px;margin-bottom:8px;display:flex;align-items:center;gap:10px;border-color:${dk === filterDate ? 'var(--accent)' : 'var(--border)'}">
+        <div style="flex:1;min-width:0">
+          <div style="font-size:15px;font-weight:700">📅 ${esc(dk)}</div>
+          <div class="tiny" style="margin-top:2px">Людей: ${uCnt} • Попыток: ${dl.length}</div>
+        </div>
+        <div style="background:${good ? 'var(--ok-bg)' : 'var(--accent-dark)'};border:1px solid ${good ? 'var(--ok)' : 'var(--accent)'};color:${good ? 'var(--ok)' : 'var(--accent-bright)'};border-radius:8px;padding:4px 10px;font-weight:800;font-size:14px">${avg}%</div>
+      </div>`;
+    }).join('');
+    openModal('Статистика по датам', `${rows}<button class="btn btn-outline mt-8" data-act="close-modal">Закрыть</button>`);
+  }
+
+  function openDateBreakdown(dk, preserveChecked = false) {
+    const all = getJson(SK.ATTEMPTS, []);
+    const dl = all.filter(r => fmtDay(r.finishedAt || r.completedAt || r.startedAt) === dk);
+    if (!dl.length) { toast('Нет попыток за ' + dk); return; }
+    const byUser = new Map();
+    for (const r of dl) {
+      if (!byUser.has(r.userName)) byUser.set(r.userName, []);
+      byUser.get(r.userName).push(r);
+    }
+    const users = Array.from(byUser.keys());
+    dateModalKey = dk;
+    if (!preserveChecked) dateModalChecked = new Set(users);
+
+    const sub = dl.filter(r => dateModalChecked.has(r.userName));
+    const uCnt = dateModalChecked.size;
+    const aCnt = sub.length;
+    const bestP = sub.reduce((m, r) => Math.max(m, r.percent || 0), 0);
+    const avgP = aCnt ? Math.round(sub.reduce((s, r) => s + (r.percent || 0), 0) / aCnt) : 0;
+    const vCnt = { 1: 0, 2: 0, 3: 0 };
+    sub.forEach(r => { if (vCnt[r.variantId] !== undefined) vCnt[r.variantId]++; });
+    const scopeLbl = uCnt === users.length ? `ОБЩАЯ МАССА (ВСЕ ${uCnt} ЧЕЛ.)` : `ВЫБРАННАЯ ГРУППА (${uCnt} ИЗ ${users.length} ЧЕЛ.)`;
+
+    const uRows = users.map(u => {
+      const ul = byUser.get(u);
+      const uAvg = Math.round(ul.reduce((s, r) => s + (r.percent || 0), 0) / ul.length);
+      const vStr = ul.map(r => `В${r.variantId} ${r.percent}% (${fmtTime(r.finishedAt || r.completedAt || r.startedAt)})`).join(', ');
+      const ch = dateModalChecked.has(u);
+      return `<div class="card alt" style="padding:8px 10px;margin-bottom:6px;display:flex;align-items:center;gap:8px">
+        <input type="checkbox" data-date-cb="${esc(u)}" ${ch ? 'checked' : ''} style="width:18px;height:18px;accent-color:var(--accent-bright);flex-shrink:0">
+        <div style="flex:1;min-width:0">
+          <div style="font-size:13px;font-weight:700">${esc(u)} <span class="tiny">(${ul.length} поп. • ср. ${uAvg}%)</span></div>
+          <div class="tiny">${esc(vStr)}</div>
+        </div>
+        <button class="btn btn-outline accent btn-sm" data-act="pick-dossier" data-uname="${esc(u)}">Досье</button>
+      </div>`;
+    }).join('');
+
+    openModal(`📅 ${dk}`, `
+      <div class="label-caps">${scopeLbl}</div>
+      <div class="row" style="gap:6px">
+        <div class="card alt" style="padding:10px 6px;margin:0;text-align:center"><div style="font-size:18px;font-weight:800">${uCnt}</div><div class="tiny">ЛЮДЕЙ</div></div>
+        <div class="card alt" style="padding:10px 6px;margin:0;text-align:center"><div style="font-size:18px;font-weight:800">${aCnt}</div><div class="tiny">ПОПЫТОК</div></div>
+        <div class="card alt" style="padding:10px 6px;margin:0;text-align:center"><div style="font-size:18px;font-weight:800;color:var(--accent-bright)">${avgP}%</div><div class="tiny">СРЕДНИЙ</div></div>
+      </div>
+      <div class="tiny" style="text-align:center;margin:6px 0 10px">Лучший: ${bestP}% • В1: ${vCnt[1]} • В2: ${vCnt[2]} • В3: ${vCnt[3]}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+        <div class="label-caps" style="margin:0">Кто решал (${users.length})</div>
+        <div style="display:flex;gap:10px">
+          <span data-act="date-sel-all" style="font-size:12px;font-weight:700;color:var(--accent-bright);cursor:pointer">Все</span>
+          <span data-act="date-sel-none" style="font-size:12px;color:var(--text-sec);cursor:pointer">Снять</span>
         </div>
       </div>
-      <div class="label-caps">По вариантам</div>
-      ${varRows}
-      ${weakHtml}
-      <div class="label-caps mt-12">История попыток</div>
-      ${histHtml}
+      ${uRows}
       <div class="row mt-12">
-        <button class="btn btn-outline accent" data-act="filter-dossier-user" data-uname="${esc(userName)}">Фильтр по нему</button>
+        <button class="btn btn-outline accent" data-act="apply-date-filter" data-dk="${esc(dk)}">Показать в списке</button>
         <button class="btn btn-amber" data-act="close-modal">Закрыть</button>
       </div>`);
   }
@@ -983,12 +1200,19 @@
     let list = all.slice();
     if (filterVar > 0) list = list.filter(a => a.variantId === filterVar);
     if (filterUser) list = list.filter(a => a.userName === filterUser);
+    if (filterDate) list = list.filter(a => fmtDay(a.finishedAt || a.completedAt || a.startedAt) === filterDate);
     if (adminSearch.trim()) {
       const q = normKey(adminSearch);
       list = list.filter(a => normKey(a.userName).includes(q));
     }
     const avg = list.length ? Math.round(list.reduce((s, r) => s + (r.percent || 0), 0) / list.length) : 0;
     const uniqUsers = new Set(list.map(r => r.userName)).size;
+    const devMap = {};
+    for (const r of all) {
+      const did = getAttDevId(r);
+      if (did) { if (!devMap[did]) devMap[did] = new Set(); devMap[did].add(r.userName); }
+    }
+    const sharedDevs = Object.values(devMap).filter(s => s.size > 1).length;
 
     const missMap = {};
     for (const r of list) {
@@ -1013,10 +1237,11 @@
         </div>`).join('') : '';
       return `<div class="card">
         <div style="font-size:15px;font-weight:700">${esc(r.userName)} — Вариант ${r.variantId} (${r.percent}%)</div>
-        <div class="muted mt-8">Баллы: ${r.score}/${r.maxScore} • Время: ${fmtDur(r.durationSeconds)} • ${fmtDate(r.finishedAt || r.completedAt)}</div>
+        <div class="muted mt-8">Баллы: ${r.score}/${r.maxScore} • Время: ${fmtDur(r.durationSeconds)} • ${fmtDate(r.finishedAt || r.completedAt)}${getAttDevId(r) ? ' • ID: ' + esc(getAttDevId(r)) : ''}</div>
         <div class="row mt-8">
           <button class="btn btn-outline" data-exp="${r.remoteKey}">${exp ? 'Скрыть ▲' : 'Ответы ▼'}</button>
           <button class="btn btn-outline accent" data-dossier="${esc(r.userName)}">📊 Досье</button>
+          ${isMaster() ? `<button class="btn btn-outline accent auto" data-act="edit-attempt-card" data-rk="${esc(r.remoteKey)}">✏</button><button class="btn btn-outline danger auto" data-act="del-attempt-card" data-rk="${esc(r.remoteKey)}">✕</button>` : ''}
         </div>
         ${det}
       </div>`;
@@ -1033,6 +1258,7 @@
       <div class="scroll-body">
         <div class="card accent-border">
           <div style="font-weight:700">Решило человек: ${uniqUsers} | Попыток: ${list.length}<br>Средний результат: ${avg}%</div>
+          ${sharedDevs ? `<div class="muted mt-8" style="color:var(--warn);font-weight:700">⚠ Разные ФИО с одного устройства: ${sharedDevs}</div>` : ''}
           ${topErr ? `<div class="muted mt-8">Частые ошибки: ${topErr}</div>` : ''}
         </div>
         <input id="adm-search" type="text" placeholder="Поиск по ФИО..." value="${esc(adminSearch)}" class="mb-8">
@@ -1049,9 +1275,11 @@
           </select>
         </div>
         <div class="row mb-8">
-          <button class="btn btn-amber" data-act="sync-now">↻ Синхронизация</button>
-          <button class="btn btn-outline accent" data-act="open-dossier">📊 Досье человека</button>
+          <button class="btn btn-amber" data-act="sync-now">↻ Синхр.</button>
+          <button class="btn btn-outline accent" data-act="open-dates">📅 По датам</button>
+          <button class="btn btn-outline accent" data-act="open-dossier">📊 Досье</button>
         </div>
+        ${filterDate ? `<button class="btn btn-outline mb-8" style="border-color:var(--warn);color:var(--warn)" data-act="clear-date-filter">📅 Фильтр по дате: ${esc(filterDate)} ✕ Сбросить</button>` : ''}
         ${cards || '<div class="card muted">Нет результатов по выбранному фильтру.</div>'}
       </div>
       ${tabsHtml('admin')}`;
@@ -1372,6 +1600,17 @@
       toast(`Правило сохранено для: ${fio}`);
       renderMaster();
     }
+    else if (act === 'edit-attempt-card') { openEditAttemptModal(t.dataset.rk || '', false); }
+    else if (act === 'del-attempt-card') {
+      if (!isMaster()) return;
+      const rk = t.dataset.rk || '';
+      setJson(SK.ATTEMPTS, getJson(SK.ATTEMPTS, []).filter(x => x.remoteKey !== rk));
+      ghDeleteAttempt(rk);
+      toast('Попытка удалена');
+      renderAdmin();
+    }
+    else if (act === 'open-dates') { openDatesPicker(); }
+    else if (act === 'clear-date-filter') { filterDate = ''; renderAdmin(); }
     else if (act === 'open-dossier') {
       if (filterUser) openUserDossier(filterUser);
       else openPickUserDossier();
@@ -1413,7 +1652,7 @@
         userName: name, variantId: v.id, variantTitle: v.title,
         startedAt: now - sec * 1000, finishedAt: now, completedAt: now, durationSeconds: sec,
         score: g.score, maxScore: g.maxScore, percent: g.percent,
-        status: 'COMPLETED', isAutoSolved: true,
+        status: 'COMPLETED', deviceId: getDeviceId(), isAutoSolved: true,
         answers, reasons, details: g.details,
       };
       const all = getJson(SK.ATTEMPTS, []);
@@ -1505,6 +1744,112 @@
     if (!t) return;
     if (t.dataset.act === 'close-modal') closeModal();
     else if (t.dataset.act === 'pick-dossier') { openUserDossier(t.dataset.uname || ''); }
+    else if (t.dataset.act === 'open-date-day') { openDateBreakdown(t.dataset.dk || '', false); }
+    else if (t.dataset.act === 'apply-date-filter') { filterDate = t.dataset.dk || ''; closeModal(); renderAdmin(); }
+    else if (t.dataset.act === 'date-sel-all') {
+      const all = getJson(SK.ATTEMPTS, []).filter(r => fmtDay(r.finishedAt || r.completedAt || r.startedAt) === dateModalKey);
+      dateModalChecked = new Set(all.map(r => r.userName));
+      openDateBreakdown(dateModalKey, true);
+    }
+    else if (t.dataset.act === 'edit-attempt') { openEditAttemptModal(t.dataset.rk || '', t.dataset.ret === '1'); }
+    else if (t.dataset.act === 'del-attempt') {
+      if (!isMaster()) return;
+      const rk = t.dataset.rk || '';
+      const uname = t.dataset.uname || '';
+      const next = getJson(SK.ATTEMPTS, []).filter(x => x.remoteKey !== rk);
+      setJson(SK.ATTEMPTS, next);
+      ghDeleteAttempt(rk);
+      toast('Попытка удалена');
+      renderAdmin();
+      if (next.some(x => normKey(x.userName) === normKey(uname))) openUserDossier(uname);
+      else closeModal();
+    }
+    else if (t.dataset.act === 'save-edit-attempt') {
+      if (!isMaster()) return;
+      const rk = t.dataset.rk || '';
+      const retD = t.dataset.ret === '1';
+      const all = getJson(SK.ATTEMPTS, []);
+      const r = all.find(x => x.remoteKey === rk);
+      if (r) {
+        const newFio = (document.getElementById('ea-fio')?.value || '').trim();
+        if (!newFio) { toast('Введите ФИО'); return; }
+        const newVar = Number(document.getElementById('ea-var')?.value || r.variantId);
+        const oldPct = r.percent, oldSc = r.score;
+        let newPct = Math.max(0, Math.min(100, Number(document.getElementById('ea-pct')?.value ?? oldPct)));
+        let newSc = Math.max(0, Math.min(r.maxScore || 25, Number(document.getElementById('ea-sc')?.value ?? oldSc)));
+        if (newPct !== oldPct && newSc === oldSc) newSc = Math.round(newPct * (r.maxScore || 25) / 100);
+        else if (newSc !== oldSc && newPct === oldPct && r.maxScore) newPct = Math.round(newSc * 100 / r.maxScore);
+        const newDur = Math.max(0, Number(document.getElementById('ea-dur')?.value ?? r.durationSeconds));
+        const dStr = (document.getElementById('ea-date')?.value || '').trim();
+        const m = /^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}):(\d{2})$/.exec(dStr);
+        if (m) {
+          const ts = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]), Number(m[4]), Number(m[5])).getTime();
+          if (!isNaN(ts)) { r.finishedAt = ts; r.completedAt = ts; r.startedAt = Math.max(0, ts - newDur * 1000); }
+        }
+        r.userName = newFio;
+        r.variantId = newVar;
+        r.variantTitle = `Вариант ${newVar}`;
+        r.percent = newPct;
+        r.score = newSc;
+        r.durationSeconds = newDur;
+        r._sha = '';
+        setJson(SK.ATTEMPTS, all);
+        ghUploadAttempt(r);
+        toast('Попытка обновлена');
+        closeModal();
+        renderAdmin();
+        if (retD) openUserDossier(newFio);
+      }
+    }
+    else if (t.dataset.act === 'open-rename-user') { openRenameUserModal(t.dataset.uname || ''); }
+    else if (t.dataset.act === 'apply-rename-user') {
+      if (!isMaster()) return;
+      const oldN = t.dataset.old || '';
+      const newN = (document.getElementById('ru-name')?.value || '').trim();
+      if (!newN || newN === oldN) { closeModal(); return; }
+      const all = getJson(SK.ATTEMPTS, []);
+      for (const r of all) {
+        if (normKey(r.userName) === normKey(oldN)) {
+          r.userName = newN;
+          r._sha = '';
+          ghUploadAttempt(r);
+        }
+      }
+      setJson(SK.ATTEMPTS, all);
+      if (normKey(filterUser) === normKey(oldN)) filterUser = newN;
+      closeModal();
+      toast(`Переименовано: ${oldN} → ${newN}`);
+      renderAdmin();
+    }
+    else if (t.dataset.act === 'confirm-del-user') {
+      if (!isMaster()) return;
+      const uname = t.dataset.uname || '';
+      openModal(`Удалить пользователя?`, `
+        <div class="muted">Будут удалены ВСЕ попытки «${esc(uname)}» на этом устройстве и на GitHub, а также его личное правило перемешивания.</div>
+        <div class="row mt-12">
+          <button class="btn btn-outline" data-act="close-modal">Отмена</button>
+          <button class="btn btn-outline danger" data-act="exec-del-user" data-uname="${esc(uname)}">Удалить всё</button>
+        </div>`);
+    }
+    else if (t.dataset.act === 'exec-del-user') {
+      if (!isMaster()) return;
+      const uname = t.dataset.uname || '';
+      const all = getJson(SK.ATTEMPTS, []);
+      const toDel = all.filter(x => normKey(x.userName) === normKey(uname));
+      const keep = all.filter(x => normKey(x.userName) !== normKey(uname));
+      setJson(SK.ATTEMPTS, keep);
+      toDel.forEach(r => ghDeleteAttempt(r.remoteKey));
+      delUserRule(uname);
+      ghUploadShuffle();
+      if (normKey(filterUser) === normKey(uname)) filterUser = '';
+      closeModal();
+      toast(`Пользователь удалён: ${uname}`);
+      renderAdmin();
+    }
+    else if (t.dataset.act === 'date-sel-none') {
+      dateModalChecked = new Set();
+      openDateBreakdown(dateModalKey, true);
+    }
     else if (t.dataset.act === 'filter-dossier-user') {
       filterUser = t.dataset.uname || '';
       closeModal();
@@ -1533,6 +1878,15 @@
       closeModal();
       toast('GitHub сохранён');
       ghSyncAttempts().then(m => { toast(m); render(); }).catch(() => {});
+    }
+  });
+
+  $modal.addEventListener('change', (e) => {
+    const u = e.target && e.target.dataset && e.target.dataset.dateCb;
+    if (u !== undefined) {
+      if (e.target.checked) dateModalChecked.add(u);
+      else dateModalChecked.delete(u);
+      openDateBreakdown(dateModalKey, true);
     }
   });
 
