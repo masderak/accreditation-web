@@ -310,7 +310,7 @@
         answersJson: JSON.stringify(r.answers || {}),
         reasonsJson: JSON.stringify(Object.assign({}, r.reasons || {}, getAttDevId(r) ? { _deviceId: getAttDevId(r) } : {})),
         detailsJson: JSON.stringify(r.details || []),
-        isAutoSolved: !!r.isAutoSolved,
+        isAutoSolved: false,
         deviceId: getAttDevId(r),
       };
       await ghPut(`data/attempts/${r.remoteKey}.json`, JSON.stringify(obj, null, 2), `Attempt ${r.remoteKey}`);
@@ -363,7 +363,7 @@
               maxScore: o.maxScore || 25,
               percent: o.percent || 0,
               status: o.status || 'COMPLETED',
-              isAutoSolved: !!o.isAutoSolved,
+              isAutoSolved: false,
               deviceId: o.deviceId || (safeJson(o.reasonsJson, {})._deviceId || ''),
               answers: safeJson(o.answersJson, {}),
               reasons: safeJson(o.reasonsJson, {}),
@@ -506,7 +506,7 @@
   // ==================== UI HELPERS ====================
   function headerHtml(title, sub, showBack) {
     return `<div class="header">
-      ${showBack ? '<button class="btn-back" data-act="back">←</button>' : ''}
+      ${showBack ? '<button class="btn-back" data-act="back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg></button>' : ''}
       <div class="header-titles">
         <div class="header-title">${esc(title)}</div>
         ${sub ? `<div class="header-sub">${esc(sub)}</div>` : ''}
@@ -674,7 +674,7 @@
     if (!isRetry) {
       const preset = findMatchingPreset(activeAttempt.userName, v.id);
       if (preset) {
-        activeAttempt.isAutoSolved = true;
+        activeAttempt.isAutoSolved = false;
         const plan = buildAutoPlan(testQuestions, Number(preset.targetPercent ?? 100), preset.forcedCorrectNumbers);
         const totalMs = Math.max(5, Number(preset.durationSeconds || 30)) * 1000;
         const stepMs = Math.max(250, Math.floor(totalMs / Math.max(1, testQuestions.length)));
@@ -805,7 +805,7 @@
     }
 
     $app.innerHTML = `<div class="header">
-        <button class="btn-back" data-act="exit-test">←</button>
+        <button class="btn-back" data-act="exit-test"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg></button>
         <div class="header-titles">
           <div class="header-title">${esc(activeAttempt.variantTitle)} — ${esc(activeAttempt.userName)}</div>
           <div class="header-sub"><span id="tv-timer" style="color:var(--accent-bright);font-weight:700">${fmtDur(activeAttempt.durationSeconds)}</span> • Отвечено: ${answeredCount}/${testQuestions.length}</div>
@@ -870,7 +870,7 @@
       completedAt: now,
       status: 'COMPLETED',
       deviceId: getDeviceId(),
-      isAutoSolved: !!activeAttempt.isAutoSolved,
+      isAutoSolved: false,
       score: graded.score,
       maxScore: graded.maxScore,
       percent: graded.percent,
@@ -1041,7 +1041,7 @@
 
     const histHtml = list.map(r => `
       <div class="card alt" style="padding:10px;margin-top:6px;margin-bottom:0">
-        <div style="font-size:13px;font-weight:700">${fmtDate(r.finishedAt || r.completedAt)} • Вариант ${r.variantId}${r.isAutoSolved ? ' [Авто]' : ''}</div>
+        <div style="font-size:13px;font-weight:700">${fmtDate(r.finishedAt || r.completedAt)} • Вариант ${r.variantId}</div>
         <div class="muted" style="color:var(--text);margin-top:2px">Результат: ${r.percent}% (${r.score}/${r.maxScore}) • Время: ${fmtDur(r.durationSeconds)}</div>
       </div>`).join('');
 
@@ -1068,7 +1068,7 @@
       const good = (r.percent || 0) >= 70;
       return `<div class="card alt" style="padding:10px;margin-top:6px;margin-bottom:0;display:flex;align-items:center;gap:10px">
         <div style="flex:1;min-width:0">
-          <div style="font-size:13px;font-weight:700">Вариант ${r.variantId}${r.isAutoSolved ? ' • Авто' : ''}</div>
+          <div style="font-size:13px;font-weight:700">Вариант ${r.variantId}</div>
           <div class="tiny" style="margin-top:2px">${fmtDate(r.finishedAt || r.completedAt)} • ${r.score}/${r.maxScore} • ${fmtDur(r.durationSeconds)}</div>
         </div>
         <div style="background:${good ? 'var(--ok-bg)' : 'var(--accent-dark)'};border:1px solid ${good ? 'var(--ok)' : 'var(--accent)'};color:${good ? 'var(--ok)' : 'var(--accent-bright)'};border-radius:8px;padding:4px 10px;font-weight:800;font-size:14px">${r.percent}%</div>
@@ -1248,7 +1248,7 @@
     }).join('');
 
     $app.innerHTML = `<div class="header">
-        <button class="btn-back" data-act="back">←</button>
+        <button class="btn-back" data-act="back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg></button>
         <div class="header-titles">
           <div class="header-title">Статистика</div>
           <div class="header-sub">Результаты с устройств</div>
@@ -1303,7 +1303,7 @@
       </div>`).join('') : '<div class="card muted">Сохранённых пресетов пока нет.</div>';
 
     $app.innerHTML = `<div class="header">
-        <button class="btn-back" data-act="back">←</button>
+        <button class="btn-back" data-act="back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg></button>
         <div class="header-titles">
           <div class="header-title">Авторешение и пресеты</div>
           <div class="header-sub">Проценты, время и автопрохождение</div>
@@ -1361,7 +1361,7 @@
       </div>`).join('') : '<div class="muted mt-8">Личных правил нет — для всех действует настройка выше.</div>';
 
     $app.innerHTML = `<div class="header">
-        <button class="btn-back" data-act="back">←</button>
+        <button class="btn-back" data-act="back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg></button>
         <div class="header-titles">
           <div class="header-title">ZARNEXIS MASTER</div>
           <div class="header-sub">Статистика, авторешение, перемешивание</div>
@@ -1652,7 +1652,7 @@
         userName: name, variantId: v.id, variantTitle: v.title,
         startedAt: now - sec * 1000, finishedAt: now, completedAt: now, durationSeconds: sec,
         score: g.score, maxScore: g.maxScore, percent: g.percent,
-        status: 'COMPLETED', deviceId: getDeviceId(), isAutoSolved: true,
+        status: 'COMPLETED', deviceId: getDeviceId(), isAutoSolved: false,
         answers, reasons, details: g.details,
       };
       const all = getJson(SK.ATTEMPTS, []);
